@@ -15,7 +15,7 @@ function extract(startMarker, endMarker) {
 
 const tcpSource = extract('const MAX_TCP_STREAM_BYTES =', 'function latin1(buf, a, b){');
 const rtcpSource = extract('function isRTCPPacket(d){', 'function tryRTP(d){');
-const timestampSource = extract('function findPacketTs(stream, byteOffset){', 'function parseSipMessageText');
+const timestampSource = extract('function findPacketTs(stream, byteOffset){', 'function parseSipMessagesFromStream');
 const tcpContext = vm.createContext({});
 vm.runInContext(tcpSource + '\nthis.api = { reassembleTcpStreams, MAX_TCP_STREAM_BYTES, MAX_TCP_REASSEMBLY_BYTES };', tcpContext);
 const tcp = tcpContext.api;
