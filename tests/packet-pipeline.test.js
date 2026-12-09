@@ -141,7 +141,7 @@ test('TCP SIP timestamp maps a message byte offset to its packet arrival', () =>
 });
 
 
-const sdpSource = extract('function canonicalIpAddress(value){', 'function analyzeRtpStreams(packets){');
+const sdpSource = extract('function canonicalIpAddress(value){', '/* Detect exact RTP copies carried on multiple observed network legs.');
 const correlationSource = extract('function correlateRTPToSDP(streams, sdpMedia){', '/* ============================================================================\\n * 10. EVS stream analysis');
 const sdpContext = vm.createContext({});
 vm.runInContext(sdpSource + '\\n' + correlationSource +
