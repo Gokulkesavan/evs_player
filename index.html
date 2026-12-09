@@ -1222,6 +1222,55 @@ function decodeUDP(d){
   const len = (d[4] << 8) | d[5];
   return { sport, dport, payload: d.subarray(8, Math.min(d.length, len || d.length)) };
 }
+function isRTCPPacket(d){
+  if (!d || d.length < 4) return false;
+
+  let off = 0;
+  let packetCount = 0;
+  while (off < d.length){
+    if (d.length - off < 4) return false;
+
+    const b0 = d[off];
+    const version = b0 >> 6;
+    const padding = (b0 >> 5) & 1;
+    const count = b0 & 0x1F;
+    const packetType = d[off + 1];
+
+    if (version !== 2 || packetType < 192 || packetType > 223) return false;
+
+    const packetLength = (((d[off + 2] << 8) | d[off + 3]) + 1) * 4;
+    if (packetLength < 4 || off + packetLength > d.length) return false;
+
+    // Check the fixed portions and count-dependent report blocks for
+    // the common RTCP packet types. This reduces RTP/RTCP PT collisions.
+    if (packetType === 200 && packetLength < 28 + count * 24) return false; // SR
+    if (packetType === 201 && packetLength < 8 + count * 24) return false;  // RR
+    if (packetType === 202 && packetLength < 8) return false;               // SDES
+    if (packetType === 203 && packetLength < 4 + count * 4) return false;    // BYE
+    if ((packetType === 204 || packetType === 205 || packetType === 206) &&
+        packetLength < 12) return false;                                    // APP/feedback
+    if (packetType === 207 && packetLength < 8) return false;               // XR
+
+    let effectiveLength = packetLength;
+    if (padding){
+      // Padding is permitted only on the final packet in a compound packet.
+      if (off + packetLength !== d.length) return false;
+      const paddingLength = d[off + packetLength - 1];
+      if (paddingLength === 0 || paddingLength > packetLength - 4) return false;
+      effectiveLength -= paddingLength;
+    }
+
+    // SR/RR report blocks must fit before any optional padding.
+    if (packetType === 200 && effectiveLength < 28 + count * 24) return false;
+    if (packetType === 201 && effectiveLength < 8 + count * 24) return false;
+
+    off += packetLength;
+    packetCount++;
+  }
+
+  return packetCount > 0 && off === d.length;
+}
+
 function tryRTP(d){
   if (d.length < 12) return null;
   if ((d[0] >> 6) !== 2) return null;
@@ -1410,8 +1459,12 @@ function decodeOne(p, rp){
     const udp = decodeUDP(payload); if (!udp) return;
     p.udp = udp; p.srcPort = udp.sport; p.dstPort = udp.dport;
     p.proto = 'UDP'; p.info = udp.sport + '→' + udp.dport;
-    const r = tryRTP(udp.payload);
-    if (r){ p.rtp = r; p.proto = 'RTP'; p.info = 'SSRC=0x' + r.ssrc.toString(16) + ' PT=' + r.pt; }
+    if (isRTCPPacket(udp.payload)){
+      p.rtcp = true; p.proto = 'RTCP'; p.info = 'RTCP';
+    } else {
+      const r = tryRTP(udp.payload);
+      if (r){ p.rtp = r; p.proto = 'RTP'; p.info = 'SSRC=0x' + r.ssrc.toString(16) + ' PT=' + r.pt; }
+    }
   } else if (next === 58){ p.proto = 'ICMPv6'; }
   else p.proto = 'IP-' + next;
 }
@@ -1427,51 +1480,194 @@ function decodeAll(rawPackets){
   }
   return out;
 }
+const MAX_TCP_STREAM_BYTES = 16 * 1024 * 1024;
+const MAX_TCP_REASSEMBLY_BYTES = 64 * 1024 * 1024;
+
 function reassembleTcpStreams(packets){
   const byKey = new Map();
   for (const p of packets){
-    if (!p.tcp || p.srcPort == null) continue;
+    if (!p.tcp || p.srcPort == null || p.dstPort == null) continue;
     const key = p.src + '|' + p.srcPort + '|' + p.dst + '|' + p.dstPort;
     if (!byKey.has(key)) byKey.set(key, []);
     byKey.get(key).push(p);
   }
+
   const streams = [];
-  byKey.forEach((arr, key) => {
-    arr.sort((a, b) => a.ts - b.ts);
-    let base = null;
-    for (const p of arr) if (p.tcp.flags & 0x02){ base = p.tcp.seq + 1; break; }
-    if (base == null){
-      const f = arr.find(p => p.tcp.payload.length);
-      if (!f) return;
-      base = f.tcp.seq;
+  const warnings = [];
+  const stats = {
+    connectionGenerations: 0, contiguousRuns: 0, duplicateSegments: 0,
+    conflictingRuns: 0, oversizedRuns: 0, memoryLimitedRuns: 0, allocatedBytes: 0
+  };
+  let allocatedBytes = 0;
+  let allocationLimitReached = false;
+
+  function emitRun(chunks, start, end, generation, key){
+    const size = end - start;
+    if (!size) return;
+    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_TCP_STREAM_BYTES){
+      stats.oversizedRuns++;
+      warnings.push('A TCP byte range exceeded the 16 MiB per-run limit and was skipped.');
+      return;
     }
-    const chunks = [], seen = new Set();
-    let maxEnd = 0;
-    for (const p of arr){
-      const pl = p.tcp.payload;
-      if (!pl.length) continue;
-      const off = ((p.tcp.seq - base) >>> 0);
-      if (off > 0x7FFFFFFF) continue;
-      const k = off + ':' + pl.length;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      chunks.push({ off, data: pl });
-      if (off + pl.length > maxEnd) maxEnd = off + pl.length;
+
+    // The data buffer and coverage bitmap share a bounded allocation budget.
+    // Missing sequence ranges are split into separate runs, never zero-filled.
+    const allocation = size * 2;
+    if (allocatedBytes + allocation > MAX_TCP_REASSEMBLY_BYTES){
+      stats.memoryLimitedRuns++;
+      allocationLimitReached = true;
+      warnings.push('TCP reassembly reached its 64 MiB memory budget; remaining runs were skipped.');
+      return;
     }
-    if (!maxEnd) return;
-    chunks.sort((a, b) => a.off - b.off);
-    const buf = new Uint8Array(maxEnd);
-    for (const c of chunks) buf.set(c.data, c.off);
-    streams.push({ src: arr[0].src, dst: arr[0].dst,
-      sport: arr[0].srcPort, dport: arr[0].dport,
-      bytes: buf, packets: arr, firstTs: arr[0].ts });
-  });
+
+    const bytes = new Uint8Array(size);
+    const written = new Uint8Array(size);
+    const byArrival = chunks.slice().sort((a, b) => a.ts - b.ts);
+    let conflict = false;
+    for (const chunk of byArrival){
+      const offset = chunk.off - start;
+      for (let i = 0; i < chunk.data.length; i++){
+        const at = offset + i;
+        if (written[at]){
+          if (bytes[at] !== chunk.data[i]) conflict = true;
+        } else {
+          bytes[at] = chunk.data[i];
+          written[at] = 1;
+        }
+      }
+    }
+
+    if (conflict){
+      stats.conflictingRuns++;
+      warnings.push('A TCP reassembly run contained conflicting overlapping bytes and was discarded.');
+      return;
+    }
+
+    allocatedBytes += allocation;
+    stats.allocatedBytes = allocatedBytes;
+    stats.contiguousRuns++;
+    let firstTs = Infinity, lastTs = -Infinity;
+    for (const chunk of chunks){
+      if (chunk.ts < firstTs) firstTs = chunk.ts;
+      if (chunk.ts > lastTs) lastTs = chunk.ts;
+    }
+    streams.push({
+      src: generation[0].src, dst: generation[0].dst,
+      sport: generation[0].srcPort, dport: generation[0].dstPort,
+      bytes, packets: generation, firstTs, lastTs,
+      baseOffset: start, connectionKey: key
+    });
+  }
+
+  for (const [key, arr] of byKey){
+    arr.sort((a, b) => a.ts - b.ts || (a.no || 0) - (b.no || 0));
+
+    // SYN starts a generation; same-ISN SYN retransmissions stay together.
+    // A changed ISN or a new SYN after FIN/RST starts a fresh generation.
+    const generations = [];
+    let active = null;
+    for (const packet of arr){
+      const flags = packet.tcp.flags || 0;
+      if (flags & 0x02){
+        if (active && (
+          active.closed ||
+          active.synSeq == null ||
+          active.synSeq !== packet.tcp.seq
+        )){
+          generations.push(active.packets);
+          active = null;
+        }
+        if (!active) active = { packets: [], synSeq: packet.tcp.seq, closed: false };
+      }
+      if (!active) active = { packets: [], synSeq: null, closed: false };
+      active.packets.push(packet);
+      if (flags & (0x01 | 0x04)) active.closed = true;
+    }
+    if (active && active.packets.length) generations.push(active.packets);
+
+    for (const generation of generations){
+      if (allocationLimitReached) break;
+      stats.connectionGenerations++;
+
+      let base = null;
+      for (const packet of generation){
+        if (packet.tcp.flags & 0x02){
+          base = (packet.tcp.seq + 1) >>> 0;
+          break;
+        }
+      }
+      if (base == null){
+        const firstPayload = generation.find(p => p.tcp.payload && p.tcp.payload.length);
+        if (!firstPayload) continue;
+        base = firstPayload.tcp.seq >>> 0;
+      }
+
+      const chunks = [];
+      const seen = new Map();
+      let generationConflict = false;
+      for (const packet of generation){
+        const data = packet.tcp.payload;
+        if (!data || !data.length) continue;
+        const offset = ((packet.tcp.seq - base) >>> 0);
+        if (offset > 0x7FFFFFFF) continue;
+        const end = offset + data.length;
+        if (!Number.isSafeInteger(end)) continue;
+
+        const signature = offset + ':' + data.length;
+        const previous = seen.get(signature);
+        if (previous){
+          let same = true;
+          for (let i = 0; i < data.length; i++){
+            if (previous[i] !== data[i]) { same = false; break; }
+          }
+          if (same){ stats.duplicateSegments++; continue; }
+          generationConflict = true;
+          continue;
+        }
+        seen.set(signature, data);
+        chunks.push({ off: offset, data, ts: packet.ts });
+      }
+
+      if (generationConflict){
+        stats.conflictingRuns++;
+        warnings.push('A TCP connection generation contained conflicting same-range retransmissions and was discarded.');
+        continue;
+      }
+      if (!chunks.length) continue;
+
+      chunks.sort((a, b) => a.off - b.off || a.ts - b.ts);
+      let run = [], runStart = 0, runEnd = 0;
+      for (const chunk of chunks){
+        const chunkEnd = chunk.off + chunk.data.length;
+        if (!run.length || chunk.off > runEnd){
+          if (run.length){
+            emitRun(run, runStart, runEnd, generation, key);
+            if (allocationLimitReached) break;
+          }
+          run = [chunk];
+          runStart = chunk.off;
+          runEnd = chunkEnd;
+        } else {
+          run.push(chunk);
+          runEnd = Math.max(runEnd, chunkEnd);
+        }
+      }
+      if (run.length && !allocationLimitReached){
+        emitRun(run, runStart, runEnd, generation, key);
+      }
+    }
+    if (allocationLimitReached) break;
+  }
+
+  streams.sort((a, b) => a.firstTs - b.firstTs);
+  streams.warnings = warnings;
+  streams.stats = stats;
   return streams;
 }
 
-/* ============================================================================
- * 8. SIP / SDP
- * ============================================================================ */
+
+
+
 function latin1(buf, a, b){
   let s = ''; const end = Math.min(b, buf.length);
   for (let i = a; i < end; i++) s += String.fromCharCode(buf[i]);
@@ -1543,6 +1739,25 @@ function parseSipUdpPacket(p){
   m.srcPort = p.srcPort; m.dstPort = p.dstPort; m.transport = 'UDP';
   return m;
 }
+function findPacketTs(stream, byteOffset){
+  const arr = stream.packets.slice().sort((a, b) => a.ts - b.ts);
+  if (!arr.length) return 0;
+  let base = null;
+  for (const p of arr) if (p.tcp.flags & 0x02){ base = (p.tcp.seq + 1) >>> 0; break; }
+  if (base == null){
+    const f = arr.find(p => p.tcp.payload && p.tcp.payload.length);
+    if (f) base = f.tcp.seq >>> 0;
+  }
+  if (base == null) return arr[0].ts;
+  const absoluteOffset = (stream.baseOffset || 0) + byteOffset;
+  for (const p of arr){
+    if (!p.tcp.payload || !p.tcp.payload.length) continue;
+    const off = ((p.tcp.seq - base) >>> 0);
+    if (off <= absoluteOffset && absoluteOffset < off + p.tcp.payload.length) return p.ts;
+  }
+  return arr[0].ts;
+}
+
 function parseSipMessagesFromStream(s, srcIp, dstIp){
   const msgs = [];
   const buf = s.bytes;
@@ -1559,7 +1774,7 @@ function parseSipMessagesFromStream(s, srcIp, dstIp){
     if (bEnd > buf.length) break;
     const bodyText = cl ? latin1(buf, hEnd, bEnd) : '';
     const m = parseSipMessageText(headerText + bodyText, kind);
-    m.ts = s.firstTs; m.src = srcIp; m.dst = dstIp;
+    m.ts = findPacketTs(s, i); m.src = srcIp; m.dst = dstIp;
     m.srcPort = s.sport; m.dstPort = s.dport; m.transport = 'TCP';
     msgs.push(m);
     i = bEnd;
@@ -1569,7 +1784,7 @@ function parseSipMessagesFromStream(s, srcIp, dstIp){
 function collectUdpSip(packets){
   const msgs = [];
   for (const p of packets){
-    if (!p.udp || p.rtp) continue;
+    if (!p.udp || p.rtp || p.rtcp) continue;
     try { const m = parseSipUdpPacket(p); if (m) msgs.push(m); } catch(e){}
   }
   return msgs;
