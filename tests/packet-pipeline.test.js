@@ -139,3 +139,80 @@ test('TCP SIP timestamp maps a message byte offset to its packet arrival', () =>
   assert.equal(findPacketTs(stream, 0), 0.1);
   assert.equal(findPacketTs(stream, 6), 0.2);
 });
+
+
+const sdpSource = extract('function canonicalIpAddress(value){', 'function analyzeRtpStreams(packets){');
+const correlationSource = extract('function correlateRTPToSDP(streams, sdpMedia){', '/* ============================================================================\\n * 10. EVS stream analysis');
+const sdpContext = vm.createContext({});
+vm.runInContext(sdpSource + '\\n' + correlationSource +
+  '\\nthis.api = { canonicalIpAddress, correlateRTPToSDP };', sdpContext);
+const sdpApi = sdpContext.api;
+
+function sdpCandidate({addr = '198.51.100.20', port = 4000, pt = 96,
+                       callId = 'call-a', ts = 0.5, name = 'EVS',
+                       rate = 16000, fmtp = 'br= bitrate'} = {}) {
+  return {
+    addr, port, callId, sip: { callId, ts },
+    codecs: [{ pt, name, rate, fmtp, isEVS: name.toUpperCase() === 'EVS' }]
+  };
+}
+function rtpStream({src = '192.0.2.10', dst = '198.51.100.20',
+                    sport = 30000, dport = 4000, pt = 96,
+                    firstTs = 1, lastTs = 2} = {}) {
+  return {
+    src, dst, sport, dport, pt, firstTs, lastTs,
+    quality: { jitterTicks: 16, maxVariationTicks: 32 }
+  };
+}
+
+test('SDP correlation confirms only a unique exact endpoint/PT match active before RTP', () => {
+  const stream = rtpStream();
+  sdpApi.correlateRTPToSDP([stream], [sdpCandidate()]);
+  assert.equal(stream.sdpMatchConfirmed, true);
+  assert.equal(stream.sdpMatchStatus, 'confirmed');
+  assert.equal(stream.sdpMatch.codec.isEVS, true);
+  assert.equal(stream.quality.clockRate, 16000);
+});
+
+test('SDP port/PT coincidence is diagnostic only, never a confirmed match', () => {
+  const stream = rtpStream();
+  sdpApi.correlateRTPToSDP([stream], [
+    sdpCandidate({ addr: '203.0.113.99', port: 4000 })
+  ]);
+  assert.equal(stream.sdpMatchConfirmed, false);
+  assert.equal(stream.sdpMatch, null);
+  assert.equal(stream.sdpMatchStatus, 'weak');
+});
+
+test('SDP correlation rejects endpoint/PT candidates from multiple Call-IDs', () => {
+  const stream = rtpStream();
+  sdpApi.correlateRTPToSDP([stream], [
+    sdpCandidate({ callId: 'call-a', ts: 0.4 }),
+    sdpCandidate({ callId: 'call-b', ts: 0.6 })
+  ]);
+  assert.equal(stream.sdpMatchConfirmed, false);
+  assert.equal(stream.sdpMatchStatus, 'ambiguous');
+});
+
+test('SDP observed after the first RTP packet cannot authorize the stream', () => {
+  const stream = rtpStream({ firstTs: 1, lastTs: 2 });
+  sdpApi.correlateRTPToSDP([stream], [sdpCandidate({ ts: 1.1 })]);
+  assert.equal(stream.sdpMatchConfirmed, false);
+  assert.equal(stream.sdpMatchStatus, 'not-active-at-first-packet');
+});
+
+test('SDP codec renegotiation during an RTP stream prevents a single mapping', () => {
+  const stream = rtpStream({ firstTs: 1, lastTs: 3 });
+  sdpApi.correlateRTPToSDP([stream], [
+    sdpCandidate({ ts: 0.5, fmtp: 'br= bitrate; bw=wb' }),
+    sdpCandidate({ ts: 2, fmtp: 'br= bitrate; bw=swb' })
+  ]);
+  assert.equal(stream.sdpMatchConfirmed, false);
+  assert.equal(stream.sdpMatchStatus, 'renegotiated-during-stream');
+});
+
+test('SDP address normalization handles equivalent IPv4 and IPv6 forms', () => {
+  assert.equal(sdpApi.canonicalIpAddress('198.51.100.20'), '4:198.51.100.20');
+  assert.equal(sdpApi.canonicalIpAddress('2001:db8::1'),
+               sdpApi.canonicalIpAddress('2001:0db8:0:0:0:0:0:1'));
+});
