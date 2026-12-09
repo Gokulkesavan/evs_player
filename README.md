@@ -13,7 +13,8 @@ The application is intended for **EVS streams only**
    - Only packets mapped to EVS by SDP are admitted to RTP stream grouping and subsequent EVS analysis.
 3. **RTP stream analysis**
    - Admitted packets are grouped into streams using RTP stream metadata, including SSRC and endpoints.
-   - Sequence numbers are used to identify duplicate packets and order packets, accounting for 16-bit sequence-number wraparound.
+   - Sequence numbers are extended across 16-bit wraparound; duplicate and out-of-order packets are counted separately, and loss is estimated only within the observed sequence-number span.
+   - RTP quality metrics include RFC 3550 interarrival jitter (using capture timestamps and the negotiated SDP RTP clock), packet-interval distribution, payload-size range, and marker count. These are capture-point estimates, not endpoint-reported measurements.
    - RTP timestamps help infer frame progression. The current implementation uses a 20 ms frame-timestamp step (320 ticks at a 16 kHz RTP clock) when inserting `SPEECH_LOST` filler records. This is an implementation assumption; review it when working with captures whose negotiated RTP clock or packetization differs.
 4. **EVS payload parsing**
    - Payloads are parsed as Compact or Header-Full EVS framing, subject to SDP's EVS Header-Full-only indication when present.
