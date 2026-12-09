@@ -1781,6 +1781,48 @@ function isSdpNegotiatedEvsPacket(p, sdpMedia){
   return !!(cands[0].codec && cands[0].codec.isEVS);
 }
 
+/* Detect exact RTP copies carried on multiple observed network legs.
+ * Keep every leg visible for per-hop quality inspection, but avoid mixing the
+ * same decoded audio more than once by default. Matching requires the same
+ * SSRC/PT, RTP sequence, RTP timestamp, and byte-identical payload. */
+function markMirroredRtpStreams(streams) {
+  const candidatesByIdentity = new Map();
+  const bytesEqual = (a, b) => {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  };
+  for (const g of streams) {
+    g.mirrorOf = null;
+    g.mirrorMatches = 0;
+    const identity = g.ssrc + '|' + g.pt;
+    const candidates = candidatesByIdentity.get(identity) || [];
+    const packetIndex = new Map();
+    for (const p of g.packets) {
+      const id = p.rtp.seq + '|' + p.rtp.ts;
+      if (!packetIndex.has(id)) packetIndex.set(id, p);
+    }
+    for (const candidate of candidates) {
+      const smallerCount = Math.min(g.uniqueCount || g.count, candidate.count);
+      if (smallerCount < 5) continue;
+      let matches = 0;
+      for (const p of g.packets) {
+        const other = candidate.packetIndex.get(p.rtp.seq + '|' + p.rtp.ts);
+        if (other && bytesEqual(p.rtp.payload, other.rtp.payload)) matches++;
+      }
+      if (matches >= 5 && matches / smallerCount >= 0.95) {
+        g.mirrorOf = candidate.rootKey;
+        g.mirrorMatches = matches;
+        break;
+      }
+    }
+    if (!g.mirrorOf) {
+      candidates.push({ packetIndex, count: g.uniqueCount || g.count, rootKey: g.key });
+      candidatesByIdentity.set(identity, candidates);
+    }
+  }
+}
+
 function correlateRTPToSDP(streams, sdpMedia){
   for (const g of streams){
     g.sdpMatch = null;
@@ -2055,6 +2097,7 @@ async function loadFile(file){
     const rtpStreams = allRtpStreams.filter(g =>
       !!(g.sdpMatch && g.sdpMatch.codec && g.sdpMatch.codec.isEVS)
     );
+    markMirroredRtpStreams(rtpStreams);
 
     state.packets = packets;
     state.sip = sipMsgs;
@@ -2073,10 +2116,13 @@ async function loadFile(file){
       }
     }
 
-    // Default to a conversation view: every detected EVS stream is selected.
-    // Users can uncheck streams they do not want in the combined playback.
+    // Default to one copy of each logical audio stream. Exact mirrored RTP
+    // legs remain visible and selectable, but are not mixed twice by default.
+    const streamByKey = new Map(rtpStreams.map(g => [g.key, g]));
     for (const [key, cls] of state.classes) {
-      if (cls.isEVS && state.analyses.has(key)) getPipe(key).mix = true;
+      if (cls.isEVS && state.analyses.has(key)) {
+        getPipe(key).mix = !streamByKey.get(key).mirrorOf;
+      }
     }
 
     renderApp();
@@ -2136,7 +2182,7 @@ function renderApp() {
       const selected = !!getPipe(g.key).mix;
       html += `<label class="mix-stream-item">
         <input type="checkbox" data-stream-key="${esc(g.key)}" ${selected ? 'checked' : ''}>
-        <span class="mix-stream-meta"><strong>0x${g.ssrc.toString(16)}</strong><small>PT ${g.pt} · ${g.count} packets</small></span>
+        <span class="mix-stream-meta"><strong>0x${g.ssrc.toString(16)}</strong><small>PT ${g.pt} · ${g.count} packets${g.mirrorOf ? ' · mirrored copy (off by default)' : ''}</small></span>
       </label>`;
     }
     html += `</div><p class="hint">Selection is synchronized with “Include in mix” on each stream card.</p></div>`;
@@ -2192,9 +2238,11 @@ function renderApp() {
             <span>SSRC: 0x${g.ssrc.toString(16)}</span>
             ${confTag}
             <span class="tag info">PT ${g.pt}</span>
+            ${g.mirrorOf ? '<span class="tag warn">Mirrored RTP copy</span>' : ''}
           </h3>
           <dl class="kv">
             <dt>Endpoints:</dt><dd>${esc(g.src)}:${g.sport} → ${esc(g.dst)}:${g.dport}</dd>
+            ${g.mirrorOf ? '<dt>Playback note:</dt><dd>Packet-identical copy of another observed network leg; excluded from the default mix to prevent duplicate audio. It remains available for individual playback and manual mixing.</dd>' : ''}
             <dt>Packets / Loss:</dt><dd>${g.count} pkts | ${g.lost} missing in observed sequence span (${g.lossPct.toFixed(1)}%)</dd>
             <dt>Duration:</dt><dd>${fmtDur(dur)}</dd>
             <dt>Sequence range:</dt><dd>${firstSeq} – ${lastSeq} (extended ${g.minSeq} – ${g.maxSeq})</dd>
@@ -2557,7 +2605,7 @@ function updateMixBar() {
       h('button', { class: 'btn ok', type: 'button', disabled: busy, text: 'Convert all to WAV', onclick: runAllStreams }),
       h('button', { class: 'btn primary', type: 'button', disabled: sel < 2 || busy, text: `Mix selected (${sel}) → WAV`, onclick: mixSelected }),
       mixState.busy ? h('span', { class: 'tag warn', text: 'Mixing…' }) : null),
-    h('div', { class: 'mini', style: 'margin-top:6px', text: 'Tick "Include in mix" on two or more streams (for example both directions of one call). They are converted at the highest selected rate, aligned by when each stream starts in the capture, and summed.' })
+    h('div', { class: 'mini', style: 'margin-top:6px', text: 'Tick "Include in mix" on two or more streams (for example both directions of one call). Exact packet-identical mirrored network legs are excluded from the default mix but can be selected manually. Streams are converted at the highest selected rate, aligned by capture start time, and summed.' })
   ];
   if (mixState.err) kids.push(h('div', { class: 'errbox', text: 'Mix failed: ' + mixState.err }));
   const r = mixState.res;
