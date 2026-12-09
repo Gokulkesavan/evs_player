@@ -2,7 +2,7 @@ name: EVS regression tests
 
 on:
   push:
-    branches: [main, cross-pipeline-hardening]
+    branches: [main, cross-pipeline-hardening, strict-sdp-correlation]
   pull_request:
     branches: [main]
 
