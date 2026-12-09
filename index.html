@@ -1968,33 +1968,69 @@ function analyzeRtpStreams(packets){
   out.sort((a, b) => b.count - a.count);
   return out;
 }
-/* Decide codec identity from SDP before RTP stream grouping. This mirrors the
- * endpoint-first, payload-type-aware matching used by correlateRTPToSDP().
- * Only packets whose selected SDP mapping is EVS are admitted to RTP analysis. */
-function isSdpNegotiatedEvsPacket(p, sdpMedia){
-  if (!p.rtp) return false;
-  const cands = [];
-  for (const sm of sdpMedia){
-    if (!sm.addr) continue;
-    if (sm.addr.toLowerCase() === p.dst.toLowerCase() && sm.port === p.dstPort){
-      for (const c of sm.codecs) if (c.pt === p.rtp.pt) cands.push({ codec: c, why: 'dst+pt' });
-    }
-    if (sm.addr.toLowerCase() === p.src.toLowerCase() && sm.port === p.srcPort){
-      for (const c of sm.codecs) if (c.pt === p.rtp.pt) cands.push({ codec: c, why: 'src+pt' });
-    }
+function canonicalIpAddress(value){
+  let address = String(value == null ? '' : value).trim();
+  if (!address) return null;
+  if (address[0] === '[' && address[address.length - 1] === ']'){
+    address = address.slice(1, -1);
   }
-  if (!cands.length){
-    for (const sm of sdpMedia){
-      if (sm.port === p.dstPort || sm.port === p.srcPort){
-        for (const c of sm.codecs) if (c.pt === p.rtp.pt) cands.push({ codec: c, why: 'port+pt' });
-      }
+  const slash = address.indexOf('/');
+  if (slash >= 0) address = address.slice(0, slash);
+  const zone = address.indexOf('%');
+  if (zone >= 0) address = address.slice(0, zone);
+
+  const parseV4 = text => {
+    const parts = text.split('.');
+    if (parts.length !== 4) return null;
+    const octets = [];
+    for (const part of parts){
+      if (!/^\d{1,3}$/.test(part)) return null;
+      const value = Number(part);
+      if (value < 0 || value > 255) return null;
+      octets.push(value);
     }
+    return octets;
+  };
+
+  if (address.includes('.')){
+    if (!address.includes(':')){
+      const v4 = parseV4(address);
+      return v4 ? '4:' + v4.join('.') : null;
+    }
+    const split = address.lastIndexOf(':');
+    const v4 = parseV4(address.slice(split + 1));
+    if (!v4) return null;
+    const high = ((v4[0] << 8) | v4[1]).toString(16);
+    const low = ((v4[2] << 8) | v4[3]).toString(16);
+    address = address.slice(0, split + 1) + high + ':' + low;
+  } else if (!address.includes(':')){
+    return null;
   }
-  if (!cands.length) return false;
-  const rank = w => w === 'dst+pt' ? 0 : w === 'src+pt' ? 1 : 2;
-  cands.sort((a, b) => rank(a.why) - rank(b.why));
-  return !!(cands[0].codec && cands[0].codec.isEVS);
+
+  address = address.toLowerCase();
+  const compression = address.indexOf('::');
+  if (compression !== address.lastIndexOf('::')) return null;
+
+  let groups;
+  if (compression >= 0){
+    const leftText = address.slice(0, compression);
+    const rightText = address.slice(compression + 2);
+    const left = leftText ? leftText.split(':') : [];
+    const right = rightText ? rightText.split(':') : [];
+    const zeros = 8 - left.length - right.length;
+    if (zeros < 1) return null;
+    groups = left.concat(Array(zeros).fill('0'), right);
+  } else {
+    groups = address.split(':');
+    if (groups.length !== 8) return null;
+  }
+
+  if (groups.length !== 8 || groups.some(group => !/^[0-9a-f]{1,4}$/.test(group))){
+    return null;
+  }
+  return '6:' + groups.map(group => parseInt(group, 16).toString(16).padStart(4, '0')).join('');
 }
+
 
 /* Detect exact RTP copies carried on multiple observed network legs.
  * Keep every leg visible for per-hop quality inspection, but avoid mixing the
@@ -2044,34 +2080,126 @@ function markMirroredRtpStreams(streams) {
 function correlateRTPToSDP(streams, sdpMedia){
   for (const g of streams){
     g.sdpMatch = null;
-    const cands = [];
+    g.sdpMatchWhy = '';
+    g.sdpCandidates = [];
+    g.sdpMatchConfirmed = false;
+    g.sdpMatchStatus = 'none';
+
+    const exact = [];
     for (const sm of sdpMedia){
-      if (!sm.addr) continue;
-      if (sm.addr.toLowerCase() === g.dst.toLowerCase() && sm.port === g.dport){
-        for (const c of sm.codecs) if (c.pt === g.pt) cands.push({ sm, codec: c, why: 'dst+pt' });
+      if (!sm.addr || !Number.isFinite(sm.port) || sm.port <= 0) continue;
+      const addr = canonicalIpAddress(sm.addr);
+      const dstAddr = canonicalIpAddress(g.dst);
+      const srcAddr = canonicalIpAddress(g.src);
+      let why = null;
+
+      if (addr && dstAddr && addr === dstAddr && sm.port === g.dport){
+        why = 'dst addr+port+pt';
+      } else if (addr && srcAddr && addr === srcAddr && sm.port === g.sport){
+        why = 'src addr+port+pt';
       }
-      if (sm.addr.toLowerCase() === g.src.toLowerCase() && sm.port === g.sport){
-        for (const c of sm.codecs) if (c.pt === g.pt) cands.push({ sm, codec: c, why: 'src+pt' });
+      if (!why) continue;
+
+      for (const codec of (sm.codecs || [])){
+        if (codec.pt !== g.pt) continue;
+        exact.push({
+          sm, codec, why,
+          callId: sm.callId || (sm.sip && sm.sip.callId) || '',
+          ts: sm.sip && sm.sip.ts
+        });
       }
     }
-    if (!cands.length){
-      for (const sm of sdpMedia){
-        if (sm.port === g.dport || sm.port === g.sport){
-          for (const c of sm.codecs) if (c.pt === g.pt) cands.push({ sm, codec: c, why: 'port+pt' });
-        }
+
+    if (exact.length){
+      g.sdpCandidates = exact;
+      // An SDP description can only negotiate media observed after it.
+      const prior = exact.filter(c =>
+        Number.isFinite(c.ts) && Number.isFinite(g.firstTs) && c.ts <= g.firstTs);
+      if (!prior.length){
+        g.sdpMatchStatus = 'not-active-at-first-packet';
+        continue;
       }
-    }
-    if (cands.length){
-      const rank = w => w === 'dst+pt' ? 0 : w === 'src+pt' ? 1 : 2;
-      cands.sort((a, b) => rank(a.why) - rank(b.why));
-      g.sdpMatch = cands[0];
+
+      // RTP has no Call-ID. If multiple dialogs advertise the same exact
+      // endpoint/PT before this stream starts, attribution is ambiguous.
+      const callIds = new Set(prior.map(c => c.callId).filter(Boolean));
+      if (prior.some(c => !c.callId)){
+        g.sdpMatchStatus = 'missing-call-id';
+        continue;
+      }
+      if (callIds.size !== 1){
+        g.sdpMatchStatus = 'ambiguous';
+        continue;
+      }
+
+      // Select the latest preceding SDP from the uniquely identified dialog.
+      const latestTs = Math.max(...prior.map(c => c.ts));
+      const latest = prior.filter(c => c.ts === latestTs);
+      const codecSignature = codec => [
+        codec.name, codec.rate, codec.fmtp || '', codec.isEVS ? 1 : 0
+      ].join('|');
+      const signatures = new Set(latest.map(c => codecSignature(c.codec)));
+      if (signatures.size !== 1){
+        g.sdpMatchStatus = 'ambiguous';
+        continue;
+      }
+
+      // Do not apply one codec mapping to a stream spanning a PT renegotiation.
+      const selectedSignature = signatures.values().next().value;
+      const selectedCallId = latest[0].callId;
+      const renegotiated = exact.some(c =>
+        c.callId === selectedCallId &&
+        Number.isFinite(c.ts) && Number.isFinite(g.lastTs) &&
+        c.ts > g.firstTs && c.ts <= g.lastTs &&
+        codecSignature(c.codec) !== selectedSignature);
+      if (renegotiated){
+        g.sdpMatchStatus = 'renegotiated-during-stream';
+        continue;
+      }
+
+      g.sdpMatch = latest[0];
+      g.sdpMatchWhy = g.sdpMatch.why;
+      g.sdpMatchConfirmed = true;
+      g.sdpMatchStatus = 'confirmed';
       if (g.quality && g.sdpMatch.codec && g.sdpMatch.codec.rate){
         const rate = g.sdpMatch.codec.rate;
         g.quality.jitterMs = g.quality.jitterTicks * 1000 / rate;
         g.quality.maxVariationMs = g.quality.maxVariationTicks * 1000 / rate;
         g.quality.clockRate = rate;
       }
+      continue;
     }
+
+    // Port/PT and PT-only matches remain diagnostic candidates. They are
+    // never authoritative because dynamic payload types are scoped to SDP.
+    const weak = [];
+    for (const sm of sdpMedia){
+      if (sm.port !== g.dport && sm.port !== g.sport) continue;
+      for (const codec of (sm.codecs || [])){
+        if (codec.pt === g.pt){
+          weak.push({
+            sm, codec, why: 'port+pt (no addr match)',
+            callId: sm.callId || (sm.sip && sm.sip.callId) || '',
+            ts: sm.sip && sm.sip.ts
+          });
+        }
+      }
+    }
+    if (!weak.length){
+      for (const sm of sdpMedia){
+        for (const codec of (sm.codecs || [])){
+          if (codec.pt === g.pt){
+            weak.push({
+              sm, codec, why: 'pt only',
+              callId: sm.callId || (sm.sip && sm.sip.callId) || '',
+              ts: sm.sip && sm.sip.ts
+            });
+          }
+        }
+      }
+    }
+    g.sdpCandidates = weak;
+    g.sdpMatchStatus = weak.length ? 'weak' : 'none';
   }
 }
 
@@ -2304,16 +2432,13 @@ async function loadFile(file){
 
     const sdpMedia = collectSdpMedia(sipMsgs);
 
-    // Filter individual RTP packets by the negotiated SDP codec BEFORE
-    // stream grouping/analysis. Non-EVS, unnegotiated, and unknown streams
-    // never enter RTP stream analysis or EVS payload/frame parsing.
-    const evsRtpPackets = packets.filter(p => isSdpNegotiatedEvsPacket(p, sdpMedia));
-    const allRtpStreams = analyzeRtpStreams(evsRtpPackets);
+    // Group every RTP flow first, then apply strict, time-consistent SDP
+    // correlation. Port/PT-only coincidences never authorize EVS decoding.
+    const allRtpStreams = analyzeRtpStreams(packets.filter(p => p.rtp));
     correlateRTPToSDP(allRtpStreams, sdpMedia);
 
-    // Keep this final guard as defence in depth.
     const rtpStreams = allRtpStreams.filter(g =>
-      !!(g.sdpMatch && g.sdpMatch.codec && g.sdpMatch.codec.isEVS)
+      g.sdpMatchConfirmed && !!(g.sdpMatch && g.sdpMatch.codec && g.sdpMatch.codec.isEVS)
     );
     markMirroredRtpStreams(rtpStreams);
 
