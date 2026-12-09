@@ -1804,13 +1804,16 @@ function markMirroredRtpStreams(streams) {
     }
     for (const candidate of candidates) {
       const smallerCount = Math.min(g.uniqueCount || g.count, candidate.count);
-      if (smallerCount < 5) continue;
+      if (smallerCount < 1) continue;
       let matches = 0;
       for (const p of g.packets) {
         const other = candidate.packetIndex.get(p.rtp.seq + '|' + p.rtp.ts);
         if (other && bytesEqual(p.rtp.payload, other.rtp.payload)) matches++;
       }
-      if (matches >= 5 && matches / smallerCount >= 0.95) {
+      // Require five matching packets when available; for very short captures,
+      // require every packet in the smaller stream to match exactly.
+      const requiredMatches = Math.min(5, smallerCount);
+      if (matches >= requiredMatches && matches / smallerCount >= 0.95) {
         g.mirrorOf = candidate.rootKey;
         g.mirrorMatches = matches;
         break;
