@@ -15,6 +15,9 @@ The application is intended for **EVS streams only**
    - Admitted packets are grouped into streams using RTP stream metadata, including SSRC and endpoints.
    - Sequence numbers are extended across 16-bit wraparound; duplicate and out-of-order packets are counted separately, and loss is estimated only within the observed sequence-number span.
    - RTP quality metrics include RFC 3550 interarrival jitter (using capture timestamps and the negotiated SDP RTP clock), packet-interval distribution, payload-size range, and marker count. These are capture-point estimates, not endpoint-reported measurements.
+   - A compact RTP arrival timeline visualizes sampled packet intervals and highlights sequence gaps, reordered packets, and duplicates. It is a capture-order diagnostic, not a playout-buffer simulation.
+   - EVS frame distribution separates speech, SID, inferred `SPEECH_LOST`, `NO_DATA`, reserved types, and parse errors. Inferred loss/DTX fillers are not received RTP frames.
+   - After decoding, PCM diagnostics report peak/RMS, full-scale sample percentage, DC offset, and zero-valued sample percentage. These describe decoded output and must not be interpreted alone as proof of network impairment.
    - RTP timestamps help infer frame progression. The current implementation uses a 20 ms frame-timestamp step (320 ticks at a 16 kHz RTP clock) when inserting `SPEECH_LOST` filler records. This is an implementation assumption; review it when working with captures whose negotiated RTP clock or packetization differs.
 4. **EVS payload parsing**
    - Payloads are parsed as Compact or Header-Full EVS framing, subject to SDP's EVS Header-Full-only indication when present.
