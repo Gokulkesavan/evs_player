@@ -511,6 +511,19 @@ pre .cm{color:#72829a;font-style:italic}
   font-style:italic;
 }
 
+.rtp-timeline-wrap{margin-top:12px;padding:10px 11px;border:1px solid var(--line);border-radius:9px;background:rgba(4,9,14,.48)}
+.rtp-timeline-head{display:flex;justify-content:space-between;gap:10px;align-items:center;font-size:11px;margin-bottom:9px}
+.rtp-timeline{height:58px;display:flex;align-items:flex-end;gap:2px;overflow:hidden;border-bottom:1px solid var(--line);padding:0 1px}
+.rtp-timeline-bar{display:block;flex:1 1 0;min-width:1px;max-width:5px;background:rgba(136,184,255,.68);border-radius:2px 2px 0 0}
+.rtp-timeline-bar.gap{background:var(--warn)}
+.rtp-timeline-bar.reorder{background:#c49aff}
+.rtp-timeline-bar.duplicate{background:var(--err)}
+.rtp-timeline-legend{display:flex;flex-wrap:wrap;gap:12px;margin-top:8px;color:var(--muted);font-size:10px}
+.rtp-timeline-legend span{display:inline-flex;align-items:center;gap:5px}
+.rtp-timeline-legend i{width:7px;height:7px;border-radius:2px;background:rgba(136,184,255,.68)}
+.rtp-timeline-legend i.gap{background:var(--warn)}
+.rtp-timeline-legend i.reorder{background:#c49aff}
+.rtp-timeline-legend i.duplicate{background:var(--err)}
 </style>
 
 <style id="evs-visual-adapter">
@@ -1661,28 +1674,80 @@ function analyzeRtpStreams(packets){
   }
   const out = [];
   for (const g of groups.values()){
+    // Extend sequence numbers against the highest sequence seen so far. This
+    // preserves wraparound while preventing reordered packets from moving the
+    // sequence epoch backwards.
     g.packets.sort((a, b) => a.ts - b.ts);
-    let prev = g.packets[0].rtp.seq, ext = prev;
-    g.packets[0].extSeq = ext;
-    for (let i = 1; i < g.packets.length; i++){
-      const s = g.packets[i].rtp.seq;
-      let d = s - prev;
-      if (d < -32768) d += 65536; else if (d > 32768) d -= 65536;
-      ext += d;
-      g.packets[i].extSeq = ext;
-      prev = s;
-    }
-    let minSeq = g.packets[0].extSeq, maxSeq = minSeq;
+    let highestExt = null;
+    const seenSeq = new Set();
+    let duplicates = 0, outOfOrder = 0;
     for (const p of g.packets){
-      if (p.extSeq < minSeq) minSeq = p.extSeq;
-      if (p.extSeq > maxSeq) maxSeq = p.extSeq;
+      let ext = p.rtp.seq;
+      if (highestExt !== null){
+        ext += Math.round((highestExt - ext) / 65536) * 65536;
+        if (ext - highestExt > 32768) ext -= 65536;
+        else if (highestExt - ext > 32768) ext += 65536;
+      }
+      p.extSeq = ext;
+      if (seenSeq.has(ext)){
+        duplicates++;
+      } else {
+        seenSeq.add(ext);
+        if (highestExt !== null && ext < highestExt) outOfOrder++;
+        if (highestExt === null || ext > highestExt) highestExt = ext;
+      }
     }
-    g.minSeq = minSeq; g.maxSeq = maxSeq;
-    g.expected = g.maxSeq - g.minSeq + 1;
-    g.lost = Math.max(0, g.expected - g.packets.length);
+    const uniqueSeq = [...seenSeq].sort((a, b) => a - b);
+    g.minSeq = uniqueSeq.length ? uniqueSeq[0] : 0;
+    g.maxSeq = uniqueSeq.length ? uniqueSeq[uniqueSeq.length - 1] : 0;
+    g.expected = uniqueSeq.length ? g.maxSeq - g.minSeq + 1 : 0;
+    g.uniqueCount = uniqueSeq.length;
+    g.duplicates = duplicates;
+    g.outOfOrder = outOfOrder;
+    // Loss is measurable only inside the observed sequence-number span.
+    g.lost = Math.max(0, g.expected - g.uniqueCount);
     g.lossPct = g.expected ? (g.lost / g.expected * 100) : 0;
     g.count = g.packets.length;
+    g.firstTs = g.packets[0].ts;
     g.lastTs = g.packets[g.packets.length - 1].ts;
+
+    // RFC 3550 interarrival jitter estimate using capture arrival timestamps.
+    // The negotiated SDP clock is applied after RTP/SDP correlation below.
+    g.quality = { jitterMs: 0, maxVariationMs: 0, meanIntervalMs: 0,
+      minIntervalMs: null, maxIntervalMs: 0, markerCount: 0,
+      minPayload: null, maxPayload: 0, avgPayload: 0, clockRate: 16000 };
+    let jitterTicks = 0, maxVariationTicks = 0, payloadTotal = 0, intervalTotal = 0;
+    let prev = null;
+    for (const p of g.packets){
+      const payloadLength = p.rtp.payload.length;
+      payloadTotal += payloadLength;
+      g.quality.minPayload = g.quality.minPayload === null
+        ? payloadLength : Math.min(g.quality.minPayload, payloadLength);
+      g.quality.maxPayload = Math.max(g.quality.maxPayload, payloadLength);
+      if (p.rtp.marker) g.quality.markerCount++;
+      if (prev){
+        const arrivalDelta = p.ts - prev.ts;
+        const intervalMs = Math.max(0, arrivalDelta * 1000);
+        intervalTotal += intervalMs;
+        g.quality.minIntervalMs = g.quality.minIntervalMs === null
+          ? intervalMs : Math.min(g.quality.minIntervalMs, intervalMs);
+        g.quality.maxIntervalMs = Math.max(g.quality.maxIntervalMs, intervalMs);
+        const arrivalDeltaTicks = arrivalDelta * 16000;
+        const rawTsDelta = (p.rtp.ts - prev.rtp.ts) >>> 0;
+        const rtpDeltaTicks = rawTsDelta >= 0x80000000
+          ? rawTsDelta - 0x100000000 : rawTsDelta;
+        const variationTicks = Math.abs(arrivalDeltaTicks - rtpDeltaTicks);
+        jitterTicks += (variationTicks - jitterTicks) / 16;
+        maxVariationTicks = Math.max(maxVariationTicks, variationTicks);
+      }
+      prev = p;
+    }
+    g.quality.jitterTicks = jitterTicks;
+    g.quality.maxVariationTicks = maxVariationTicks;
+    g.quality.jitterMs = jitterTicks * 1000 / 16000;
+    g.quality.maxVariationMs = maxVariationTicks * 1000 / 16000;
+    g.quality.meanIntervalMs = g.count > 1 ? intervalTotal / (g.count - 1) : 0;
+    g.quality.avgPayload = g.count ? payloadTotal / g.count : 0;
     out.push(g);
   }
   out.sort((a, b) => b.count - a.count);
@@ -1740,6 +1805,12 @@ function correlateRTPToSDP(streams, sdpMedia){
       const rank = w => w === 'dst+pt' ? 0 : w === 'src+pt' ? 1 : 2;
       cands.sort((a, b) => rank(a.why) - rank(b.why));
       g.sdpMatch = cands[0];
+      if (g.quality && g.sdpMatch.codec && g.sdpMatch.codec.rate){
+        const rate = g.sdpMatch.codec.rate;
+        g.quality.jitterMs = g.quality.jitterTicks * 1000 / rate;
+        g.quality.maxVariationMs = g.quality.maxVariationTicks * 1000 / rate;
+        g.quality.clockRate = rate;
+      }
     }
   }
 }
@@ -1875,8 +1946,18 @@ function analyzeEvsStream(g){
   }
   const rateCounts = [...counts.entries()].sort((a, b) => b[1] - a[1]);
 
+  const modeStats = { speech: 0, sid: 0, speechLost: 0, noData: 0, reserved: 0, errors: 0 };
+  for (const fr of frames) {
+    if (fr.lost || fr.idx === 14) modeStats.speechLost++;
+    else if (fr.noData || fr.idx === 15) modeStats.noData++;
+    else if ((fr.mode === 0 && fr.idx === 12) || (fr.mode === 1 && fr.idx === 9)) modeStats.sid++;
+    else if (/Reserved/.test(fr.label || '')) modeStats.reserved++;
+    else if (fr.error) modeStats.errors++;
+    else modeStats.speech++;
+  }
+
   return { frames, perPacket, lostPackets, noDataFillers, parseErrors, duplicatesDropped,
-           rateCounts, total: frames.length };
+           rateCounts, modeStats, total: frames.length };
 }
 /* ============================================================================
  * 11. PCM to WAV conversion tool logic
@@ -1921,14 +2002,20 @@ function pcmToWav(pcmBuffer, sampleRate, numChannels, format = 's16le') {
 
 function pcmStats(pcm) {
   const s = toInt16(pcm, 's16le');
-  let peak = 0, sum = 0;
+  let peak = 0, sum = 0, signedSum = 0, clippedSamples = 0, zeroSamples = 0;
   for (let i = 0; i < s.length; i++) {
-    const a = Math.abs(s[i]);
+    const v = s[i], a = Math.abs(v);
     if (a > peak) peak = a;
-    sum += s[i] * s[i];
+    if (a >= 32767) clippedSamples++;
+    if (v === 0) zeroSamples++;
+    signedSum += v;
+    sum += v * v;
   }
   const rms = s.length ? Math.sqrt(sum / s.length) : 0;
-  return { samples: s.length, peak, rmsDb: rms > 0 ? 20 * Math.log10(rms / 32768) : -Infinity };
+  return { samples: s.length, peak, rmsDb: rms > 0 ? 20 * Math.log10(rms / 32768) : -Infinity,
+    dcOffset: s.length ? signedSum / s.length : 0,
+    clippedSamples, clippedPct: s.length ? clippedSamples / s.length * 100 : 0,
+    zeroSamples, zeroPct: s.length ? zeroSamples / s.length * 100 : 0 };
 }
 
 /* ============================================================================
@@ -1997,6 +2084,34 @@ async function loadFile(file){
     $('#drop').innerHTML = `<h2>Error reading capture</h2><p style="color:var(--err)">${esc(err.message)}</p>
       <button class="btn primary" onclick="location.reload()">Try another file</button>`;
   }
+}
+
+/* Compact packet-arrival timeline. Bars are sampled for large captures so the
+ * UI remains responsive; a tall bar means a longer capture-time interval. */
+function buildRtpTimeline(g, maxBars = 180) {
+  const packets = g.packets || [];
+  if (!packets.length) return [];
+  const stride = Math.max(1, Math.ceil(packets.length / maxBars));
+  const intervals = [];
+  for (let i = 1; i < packets.length; i++) intervals.push(Math.max(0, (packets[i].ts - packets[i - 1].ts) * 1000));
+  const sorted = intervals.slice().sort((a, b) => a - b);
+  const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : 20;
+  const scale = Math.max(20, p95);
+  const bars = [];
+  for (let start = 0; start < packets.length; start += stride) {
+    const end = Math.min(packets.length, start + stride);
+    let interval = 0, samples = 0, anomaly = '';
+    for (let i = Math.max(1, start); i < end; i++) {
+      interval += intervals[i - 1] || 0; samples++;
+      const prev = packets[i - 1], cur = packets[i];
+      if (cur.extSeq === prev.extSeq) anomaly = 'duplicate';
+      else if (cur.extSeq < prev.extSeq) anomaly = 'reorder';
+      else if (cur.extSeq - prev.extSeq > 1 && anomaly !== 'reorder') anomaly = 'gap';
+    }
+    const ms = samples ? interval / samples : (intervals[0] || 0);
+    bars.push({ height: Math.max(3, Math.min(100, ms / scale * 55)), anomaly, ms });
+  }
+  return bars;
 }
 
 function renderApp() {
@@ -2080,7 +2195,7 @@ function renderApp() {
           </h3>
           <dl class="kv">
             <dt>Endpoints:</dt><dd>${esc(g.src)}:${g.sport} → ${esc(g.dst)}:${g.dport}</dd>
-            <dt>Packets / Loss:</dt><dd>${g.count} pkts | ${g.lost} lost (${g.lossPct.toFixed(1)}%)</dd>
+            <dt>Packets / Loss:</dt><dd>${g.count} pkts | ${g.lost} missing in observed sequence span (${g.lossPct.toFixed(1)}%)</dd>
             <dt>Duration:</dt><dd>${fmtDur(dur)}</dd>
             <dt>Sequence range:</dt><dd>${firstSeq} – ${lastSeq} (extended ${g.minSeq} – ${g.maxSeq})</dd>
             <dt>RTP timestamp range:</dt><dd>${firstRtpTs} – ${lastRtpTs}</dd>
@@ -2088,13 +2203,34 @@ function renderApp() {
             <dt>Mean packet interval:</dt><dd>${meanGapMs.toFixed(2)} ms (capture timestamps)</dd>
             <dt>Destination:</dt><dd>${esc(g.dst)}:${g.dport}</dd>
           </dl>
+          <div class="panelbox" style="margin-top:10px">
+            <h4>RTP Quality · sngrep-style</h4>
+            <div class="frow"><span class="k">RFC 3550 interarrival jitter</span><span class="v">${g.quality.jitterMs.toFixed(2)} ms (clock ${g.quality.clockRate} Hz)</span></div>
+            <div class="frow"><span class="k">Maximum transit variation</span><span class="v">${g.quality.maxVariationMs.toFixed(2)} ms</span></div>
+            <div class="frow"><span class="k">Out-of-order / duplicates</span><span class="v">${g.outOfOrder} / ${g.duplicates}</span></div>
+            <div class="frow"><span class="k">Packet interval avg / min / max</span><span class="v">${g.quality.meanIntervalMs.toFixed(2)} / ${(g.quality.minIntervalMs ?? 0).toFixed(2)} / ${g.quality.maxIntervalMs.toFixed(2)} ms</span></div>
+            <div class="frow"><span class="k">Payload size min / max / avg</span><span class="v">${g.quality.minPayload ?? 0} / ${g.quality.maxPayload} / ${g.quality.avgPayload.toFixed(1)} bytes</span></div>
+            <div class="frow"><span class="k">RTP marker packets</span><span class="v">${g.quality.markerCount}</span></div>
+            <p class="hint" style="margin:8px 0 0">Jitter is estimated from capture arrival times and the negotiated SDP RTP clock; it describes this capture point, not necessarily the endpoint's experienced jitter. Loss is estimated only between observed sequence boundaries.</p>
+          </div>
       `;
 
       if (cls.isEVS && ana) {
         const res = resolveOutputFs(cls, ana.frames);
+        const timeline = buildRtpTimeline(g);
+        const modeStats = ana.modeStats || { speech: 0, sid: 0, speechLost: ana.lostPackets, noData: ana.noDataFillers, reserved: 0, errors: ana.parseErrors };
         html += `
           <div class="panelbox" style="margin-top:10px">
             <h4>EVS Stream Payload Analysis</h4>
+            <div class="frow"><span class="k">Frame distribution</span><span class="v">Speech ${modeStats.speech} · SID ${modeStats.sid} · Lost ${modeStats.speechLost} · NO_DATA ${modeStats.noData}</span></div>
+            <div class="frow"><span class="k">Reserved / parse errors</span><span class="v">${modeStats.reserved} / ${modeStats.errors + ana.parseErrors}</span></div>
+            <div class="rtp-timeline-wrap">
+              <div class="rtp-timeline-head"><strong>RTP arrival timeline</strong><span class="hint">sampled · capture-time intervals</span></div>
+              <div class="rtp-timeline" role="img" aria-label="RTP packet arrival interval timeline">
+                ${timeline.map(b => `<span class="rtp-timeline-bar ${b.anomaly}" title="${b.ms.toFixed(2)} ms${b.anomaly ? ' · ' + b.anomaly : ''}" style="height:${b.height}%"></span>`).join('')}
+              </div>
+              <div class="rtp-timeline-legend"><span><i class="normal"></i>Normal</span><span><i class="gap"></i>Sequence gap</span><span><i class="reorder"></i>Reordered</span><span><i class="duplicate"></i>Duplicate</span></div>
+            </div>
             <div class="frow"><span class="k">Reconstructed Frames</span><span class="v">${ana.total}</span></div>
             <div class="frow"><span class="k">Lost Fillers (SPEECH_LOST)</span><span class="v">${ana.lostPackets}</span></div>
             <div class="frow"><span class="k">DTX Fillers (NO_DATA)</span><span class="v">${ana.noDataFillers}</span></div>
@@ -2392,6 +2528,11 @@ function renderPipe(key) {
     const dur = p.stats.samples / p.fs, exp = ana.total * FRAME_SEC;
     kids.push(frow('Result', `${fmtDur(dur)} · ${p.fs / 1000} kHz · mono · ${fmtBytes(p.pcm.length)} PCM`));
     kids.push(frow('Peak / RMS', `${p.stats.peak} / ${isFinite(p.stats.rmsDb) ? p.stats.rmsDb.toFixed(1) + ' dBFS' : 'silent'}`));
+    kids.push(frow('Clipped samples', `${p.stats.clippedSamples.toLocaleString()} (${p.stats.clippedPct.toFixed(3)}%)`));
+    kids.push(frow('DC offset', p.stats.dcOffset.toFixed(2) + ' (signed PCM units)'));
+    kids.push(frow('Zero-valued samples', `${p.stats.zeroSamples.toLocaleString()} (${p.stats.zeroPct.toFixed(2)}%)`));
+    if (p.stats.clippedPct > 0.01) kids.push(h('div', { class: 'warnbox', text: 'Decoded PCM contains full-scale samples. This may indicate clipping in the decoded output; inspect the source and decoder settings before treating it as a network fault.' }));
+    if (Math.abs(p.stats.dcOffset) > 500) kids.push(h('div', { class: 'warnbox', text: 'Decoded PCM has a measurable DC offset. This is a decoder/output diagnostic, not proof of RTP impairment.' }));
     if (p.stats.peak === 0) kids.push(h('div', { class: 'warnbox', text: 'Decoded audio is digital silence. Check the frame types, sample rate and decoder log.' }));
     if (Math.abs(dur - exp) > 0.04) kids.push(h('div', { class: 'warnbox', text: `Decoded length (${dur.toFixed(3)} s) differs from frames × 20 ms (${exp.toFixed(3)} s). A large gap points to a desynced decoder input.` }));
     if (p.stats.peak >= 32767) kids.push(h('div', { class: 'warnbox', text: 'Samples reach full scale, so the audio may be clipped.' }));
